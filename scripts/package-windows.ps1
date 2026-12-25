@@ -14,10 +14,12 @@ switch ($windowsArch) {
     "x64" {
         $cmakeArch = "x64"
         $rustTarget = if ($env:RUST_TARGET) { $env:RUST_TARGET } else { "x86_64-pc-windows-msvc" }
+        $vsToolsComponent = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
     }
     "arm64" {
         $cmakeArch = "ARM64"
         $rustTarget = if ($env:RUST_TARGET) { $env:RUST_TARGET } else { "aarch64-pc-windows-msvc" }
+        $vsToolsComponent = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
     }
     default {
         throw "Unsupported WINDOWS_ARCH '$windowsArch'. Expected x64 or arm64."
@@ -29,42 +31,151 @@ $stageDir = if ($env:STAGE_DIR) { $env:STAGE_DIR } else { Join-Path $rootDir ".w
 $buildsDir = if ($env:BUILDS_DIR) { $env:BUILDS_DIR } else { Join-Path $rootDir "builds" }
 $archivePath = Join-Path $buildsDir "MatrixMediaArchiverQt-$version-windows-$windowsArch.zip"
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [Parameter(ValueFromRemainingArguments = $true)]
+        [object[]]$ArgumentList
+    )
+
+    & $FilePath @ArgumentList
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "$FilePath exited with code $LASTEXITCODE"
+    }
+}
+
+function Get-VsWherePath {
+    $command = Get-Command vswhere.exe -ErrorAction SilentlyContinue
+    if ($command) {
+        return $command.Source
+    }
+
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if ($programFilesX86) {
+        $fallback = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $fallback) {
+            return $fallback
+        }
+    }
+
+    return $null
+}
+
+function Get-VisualStudioInstallation {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RequiredComponent
+    )
+
+    $vswhere = Get-VsWherePath
+    if (-not $vswhere) {
+        throw "vswhere.exe was not found; cannot locate a Visual Studio installation."
+    }
+
+    $installationPath = & $vswhere -latest -products * -requires $RequiredComponent -property installationPath 2>$null
+    $installationVersion = & $vswhere -latest -products * -requires $RequiredComponent -property installationVersion 2>$null
+    if (-not $installationPath -or -not $installationVersion) {
+        throw "No Visual Studio installation with $RequiredComponent was found."
+    }
+
+    return [pscustomobject]@{
+        Path = ($installationPath | Select-Object -First 1).ToString().Trim()
+        Version = ($installationVersion | Select-Object -First 1).ToString().Trim()
+    }
+}
+
+function Get-CMakeVisualStudioGenerator {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InstallationVersion
+    )
+
+    if ($env:CMAKE_GENERATOR) {
+        return $env:CMAKE_GENERATOR
+    }
+
+    $major = [int]($InstallationVersion.Split(".")[0])
+    $generator = switch ($major) {
+        18 { "Visual Studio 18 2026" }
+        17 { "Visual Studio 17 2022" }
+        16 { "Visual Studio 16 2019" }
+        default { throw "Unsupported Visual Studio major version $major ($InstallationVersion)." }
+    }
+
+    $cmakeHelp = & cmake --help | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "cmake --help exited with code $LASTEXITCODE"
+    }
+    if ($cmakeHelp -notmatch [regex]::Escape($generator)) {
+        throw "CMake does not support generator '$generator' required by Visual Studio $InstallationVersion. Install CMake 4.2 or newer for Visual Studio 2026."
+    }
+
+    return $generator
+}
+
+function Get-VcCrtDirectories {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RedistVersionDir,
+        [Parameter(Mandatory = $true)]
+        [string]$Architecture
+    )
+
+    $architectureCandidates = @($Architecture, $Architecture.ToLowerInvariant(), $Architecture.ToUpperInvariant()) |
+        Select-Object -Unique
+    $directories = New-Object System.Collections.Generic.List[string]
+
+    foreach ($architectureName in $architectureCandidates) {
+        $architectureDir = Join-Path $RedistVersionDir $architectureName
+        if (-not (Test-Path $architectureDir)) {
+            continue
+        }
+
+        Get-ChildItem -Path $architectureDir -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch "Debug" } |
+            Sort-Object Name -Descending |
+            ForEach-Object { $directories.Add($_.FullName) }
+    }
+
+    return $directories
+}
+
 function Get-VcRuntimeDirectory {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Architecture
+        [string]$Architecture,
+        [string]$VisualStudioInstallPath
     )
 
     $candidatePaths = New-Object System.Collections.Generic.List[string]
 
     if ($env:VCToolsRedistDir) {
-        $candidatePaths.Add((Join-Path $env:VCToolsRedistDir "$Architecture\\Microsoft.VC143.CRT"))
+        foreach ($crtDir in (Get-VcCrtDirectories -RedistVersionDir $env:VCToolsRedistDir -Architecture $Architecture)) {
+            $candidatePaths.Add($crtDir)
+        }
     }
 
+    $redistRoots = New-Object System.Collections.Generic.List[string]
     if ($env:VCINSTALLDIR) {
-        $redistRoot = Join-Path $env:VCINSTALLDIR "Redist\\MSVC"
-        if (Test-Path $redistRoot) {
-            Get-ChildItem -Path $redistRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object {
-                    $candidatePaths.Add((Join-Path $_.FullName "$Architecture\\Microsoft.VC143.CRT"))
-                }
-        }
+        $redistRoots.Add((Join-Path $env:VCINSTALLDIR "Redist\MSVC"))
+    }
+    if ($VisualStudioInstallPath) {
+        $redistRoots.Add((Join-Path $VisualStudioInstallPath "VC\Redist\MSVC"))
     }
 
-    $vswhere = Get-Command vswhere.exe -ErrorAction SilentlyContinue
-    if ($vswhere) {
-        $installationPath = & $vswhere.Source -latest -products * -property installationPath 2>$null
-        if ($installationPath) {
-            $redistRoot = Join-Path $installationPath "VC\\Redist\\MSVC"
-            if (Test-Path $redistRoot) {
-                Get-ChildItem -Path $redistRoot -Directory -ErrorAction SilentlyContinue |
-                    Sort-Object Name -Descending |
-                    ForEach-Object {
-                        $candidatePaths.Add((Join-Path $_.FullName "$Architecture\\Microsoft.VC143.CRT"))
-                    }
-            }
+    foreach ($redistRoot in $redistRoots) {
+        if (-not (Test-Path $redistRoot)) {
+            continue
         }
+
+        Get-ChildItem -Path $redistRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                foreach ($crtDir in (Get-VcCrtDirectories -RedistVersionDir $_.FullName -Architecture $Architecture)) {
+                    $candidatePaths.Add($crtDir)
+                }
+            }
     }
 
     foreach ($candidatePath in $candidatePaths) {
@@ -78,29 +189,37 @@ function Get-VcRuntimeDirectory {
 
 New-Item -ItemType Directory -Force -Path $buildsDir | Out-Null
 
-rustup target add $rustTarget
+$visualStudio = Get-VisualStudioInstallation -RequiredComponent $vsToolsComponent
+$cmakeGenerator = Get-CMakeVisualStudioGenerator -InstallationVersion $visualStudio.Version
+Write-Host "Using Visual Studio $($visualStudio.Version) at $($visualStudio.Path)"
+Write-Host "Using CMake generator '$cmakeGenerator' for $cmakeArch"
+
+Invoke-NativeCommand rustup target add $rustTarget
 
 $cmakeConfigureArgs = @(
     "-S", $rootDir,
     "-B", $buildDir,
-    "-G", "Visual Studio 17 2022",
+    "-G", $cmakeGenerator,
     "-A", $cmakeArch,
     "-DMATRIX_MEDIA_ARCHIVER_BACKEND_RUST_TARGET=$rustTarget"
 )
-& cmake @cmakeConfigureArgs
+if ($env:QT_ROOT_DIR) {
+    $cmakeConfigureArgs += "-DCMAKE_PREFIX_PATH=$($env:QT_ROOT_DIR)"
+}
+Invoke-NativeCommand cmake @cmakeConfigureArgs
 
 $cmakeBuildArgs = @(
     "--build", $buildDir,
     "--config", "Release"
 )
-& cmake @cmakeBuildArgs
+Invoke-NativeCommand cmake @cmakeBuildArgs
 
 $ctestArgs = @(
     "--test-dir", $buildDir,
     "--build-config", "Release",
     "--output-on-failure"
 )
-& ctest @ctestArgs
+Invoke-NativeCommand ctest @ctestArgs
 
 $releaseDir = Join-Path $buildDir "Release"
 $appExe = Join-Path $releaseDir "MatrixMediaArchiverQt.exe"
@@ -123,7 +242,7 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 Copy-Item $appExe $stageDir
 Copy-Item $backendExe $stageDir
 
-& $windeployqt `
+Invoke-NativeCommand $windeployqt `
     --release `
     --compiler-runtime `
     --no-translations `
@@ -137,7 +256,7 @@ foreach ($dllName in @("D3Dcompiler_47.dll", "opengl32sw.dll", "libEGL.dll", "li
     }
 }
 
-$vcRuntimeDir = Get-VcRuntimeDirectory -Architecture $windowsArch
+$vcRuntimeDir = Get-VcRuntimeDirectory -Architecture $windowsArch -VisualStudioInstallPath $visualStudio.Path
 if (-not $vcRuntimeDir) {
     throw "Could not locate the Visual C++ runtime redistributables for $windowsArch."
 }
@@ -160,7 +279,7 @@ $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
 if ($sevenZip) {
     Push-Location $stageDir
     try {
-        & $sevenZip.Source a -bd -mmt=1 -tzip -mx=9 -mfb=258 -mpass=15 $archivePath *
+        Invoke-NativeCommand $sevenZip.Source a -bd -mmt=1 -tzip -mx=9 -mfb=258 -mpass=15 $archivePath *
     } finally {
         Pop-Location
     }
